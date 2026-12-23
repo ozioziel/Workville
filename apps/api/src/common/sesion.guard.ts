@@ -16,8 +16,17 @@ export const SOLO_ARBITRO = 'solo_arbitro';
 export const SoloArbitro = () => SetMetadata(SOLO_ARBITRO, true);
 
 export const PERMITIR_SUSPENDIDO = 'permitir_suspendido';
-/** Endpoints que una cuenta suspendida sí puede usar (ver su perfil, escribirle al equipo). */
+/**
+ * Endpoints que una cuenta suspendida sí puede usar: ver su perfil, escribirle al equipo y terminar los pedidos que ya
+ * tienen dinero en juego (entregar, liberar, disputar, pruebas y chat). Lo que empieza algo nuevo (pagar un pedido,
+ * pagar un local) lo frena exigirNoSuspendido en el servicio.
+ */
 export const PermitirSuspendido = () => SetMetadata(PERMITIR_SUSPENDIDO, true);
+
+/** Frena a una cuenta suspendida en lo que empieza algo nuevo, dentro de un endpoint que sí le está permitido. */
+export function exigirNoSuspendido(usuario: { suspendido: boolean }, que: string): void {
+  if (usuario.suspendido) throw new ForbiddenException(`Tu cuenta está suspendida: no puedes ${que}. Sí puedes terminar los pedidos que ya están pagados.`);
+}
 
 /**
  * Exige una sesión de Supabase válida (Authorization: Bearer <access_token>).

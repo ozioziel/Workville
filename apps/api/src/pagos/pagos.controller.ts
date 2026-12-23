@@ -18,7 +18,7 @@ import {
   Min,
   ValidateNested,
 } from 'class-validator';
-import { SesionGuard } from '../common/sesion.guard';
+import { PermitirSuspendido, SesionGuard } from '../common/sesion.guard';
 import { serializar } from '../common/serializar';
 import { UsuarioActual } from '../common/usuario-actual';
 import type { Usuario } from '../generated/prisma/client';
@@ -183,29 +183,34 @@ export class PagosController {
     return serializar(await this.pagos.pedirCambiosPlan(yo, id, dto.comentario));
   }
 
+  @PermitirSuspendido()
   @Post('pedidos/:id/directo/entregado')
   @HttpCode(200)
   async entregadoDirecto(@UsuarioActual() yo: Usuario, @Param('id', ParseUUIDPipe) id: string) {
     return serializar(await this.pagos.entregadoDirecto(yo, id));
   }
 
+  @PermitirSuspendido()
   @Post('pedidos/:id/directo/recibido')
   @HttpCode(200)
   async recibidoDirecto(@UsuarioActual() yo: Usuario, @Param('id', ParseUUIDPipe) id: string) {
     return serializar(await this.pagos.recibidoDirecto(yo, id));
   }
 
+  @PermitirSuspendido()
   @Post('pedidos/:id/pruebas/subida')
   @Throttle({ default: { limit: process.env.NODE_ENV === 'test' ? 10_000 : 30, ttl: 60_000 } })
   async subidaPrueba(@UsuarioActual() yo: Usuario, @Param('id', ParseUUIDPipe) id: string, @Body() dto: SubidaPruebaDto) {
     return this.pagos.subidaPrueba(yo, id, dto);
   }
 
+  @PermitirSuspendido()
   @Post('pedidos/:id/pruebas')
   async prueba(@UsuarioActual() yo: Usuario, @Param('id', ParseUUIDPipe) id: string, @Body() dto: PruebaDto) {
     return serializar(await this.pagos.registrarPrueba(yo, id, dto));
   }
 
+  @PermitirSuspendido()
   @Delete('pruebas/:id')
   @HttpCode(200)
   async quitarPrueba(@UsuarioActual() yo: Usuario, @Param('id', ParseUUIDPipe) id: string) {
@@ -213,23 +218,27 @@ export class PagosController {
   }
 
   /** Ver una prueba: URL firmada (archivo), token del video o el enlace. */
+  @PermitirSuspendido()
   @Get('pruebas/:id')
   async verPrueba(@UsuarioActual() yo: Usuario, @Param('id', ParseUUIDPipe) id: string) {
     return this.pagos.verPrueba(yo, id);
   }
 
+  @PermitirSuspendido()
   @Get('pedidos/:id/expediente')
   async expediente(@UsuarioActual() yo: Usuario, @Param('id', ParseUUIDPipe) id: string) {
     return serializar(await this.pagos.expediente(yo, id));
   }
 
   /** Paso del contrato v2 hecho en Stellar Lab (se pega el hash; la API lo verifica en la red). */
+  @PermitirSuspendido()
   @Post('pedidos/:id/fases/pasos')
   async pasoV2(@UsuarioActual() yo: Usuario, @Param('id', ParseUUIDPipe) id: string, @Body() dto: PasoV2Dto) {
     return serializar(await this.pagos.declararV2(yo, id, { ...dto, funcion: dto.accion }));
   }
 
   /** Volver a leer el pedido en el contrato (botón "Actualizar desde la red"). */
+  @PermitirSuspendido()
   @Post('pedidos/:id/sincronizar')
   @HttpCode(200)
   async sincronizar(@UsuarioActual() yo: Usuario, @Param('id', ParseUUIDPipe) id: string) {
