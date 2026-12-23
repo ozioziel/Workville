@@ -47,7 +47,25 @@ export function PanelPedido({ id }: { id: string }) {
   }, [cargar, version]);
 
   if (!usuario) return <p className="tenue">Entra con tu wallet para ver tus pedidos.</p>;
-  if (pedido === undefined) return <Cargando />;
+  // Si la primera carga falla, se muestra el error con «Reintentar» (antes se quedaba en «Cargando…» para siempre).
+  if (pedido === undefined) {
+    if (!error) return <Cargando />;
+    return (
+      <div className="pila-compacta">
+        <Aviso tipo="peligro">No se pudo cargar el pedido: {error}</Aviso>
+        <button
+          type="button"
+          className="boton"
+          onClick={() => {
+            setError(null);
+            void cargar();
+          }}
+        >
+          Reintentar
+        </button>
+      </div>
+    );
+  }
   if (pedido === null) return <Aviso tipo="peligro">No encontramos este pedido o no participas en él.</Aviso>;
 
   const rol = rolEnPedido(pedido, usuario.id, usuario.rol === 'arbitro');

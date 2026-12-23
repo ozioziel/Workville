@@ -26,6 +26,24 @@ import { PrismaService } from '../prisma/prisma.service';
 
 const CORREO = /^[^@\s]+@[^@\s]+\.[^@\s]+$/;
 
+/**
+ * Servidores de notificaciones de los navegadores (Chrome/Edge/Opera, Firefox, Safari, Edge antiguo). El servidor
+ * le hace un POST al `endpoint` que manda la persona: sin esta lista, alguien podía hacer que WorkVille enviara
+ * pedidos a cualquier dirección (incluso de su red interna).
+ */
+const SERVICIOS_PUSH = [/^fcm\.googleapis\.com$/, /^updates\.push\.services\.mozilla\.com$/, /(^|\.)push\.apple\.com$/, /(^|\.)notify\.windows\.com$/];
+/** Suscripciones por persona (una por navegador o dispositivo): al pasar, se borra la más vieja. */
+const MAX_SUSCRIPCIONES = 10;
+
+export function esServicioPush(endpoint: string): boolean {
+  try {
+    const url = new URL(endpoint);
+    return url.protocol === 'https:' && !url.port && SERVICIOS_PUSH.some((r) => r.test(url.hostname));
+  } catch {
+    return false;
+  }
+}
+
 class LlavesPushDto {
   @IsString()
   @Length(10, 200)
@@ -124,7 +142,9 @@ export class NotificacionesService {
     const carga = JSON.stringify({ titulo: 'WorkVille', texto, url });
     for (const s of suscripciones) {
       try {
-        await webpush.sendNotification({ endpoint: s.endpoint, keys: { p256dh: s.p256dh, auth: s.auth } }, carga, { TTL: 24 * 3600 });
+        // Las suscripciones guardadas antes de la lista de servicios no se usan si no están en ella.
+        if (!esServicioPush(s.endpoint)) continue;
+        await webpush.sendNotification({ endpoint: s.endpoint, keys: { p256dh: s.p256dh, auth: s.auth } }, carga, { TTL: 24 * 3600, timeout: 10_000 });
       } catch (e) {
         const estado = (e as { statusCode?: number }).statusCode;
         // El navegador ya no acepta esta suscripción: se borra.
@@ -165,11 +185,19 @@ export class NotificacionesController {
   @UseGuards(SesionGuard)
   async suscribir(@UsuarioActual() yo: Usuario, @Body() dto: SuscripcionDto) {
     if (!this.config.servicios.push) throw new BadRequestException('Las notificaciones no están activas en este servidor');
+    if (!esServicioPush(dto.endpoint)) throw new BadRequestException('Suscripción inválida: no es de un servicio de notificaciones conocido');
     await this.prisma.suscripcionPush.upsert({
       where: { endpoint: dto.endpoint },
       update: { usuario_id: yo.id, p256dh: dto.keys.p256dh, auth: dto.keys.auth },
       create: { usuario_id: yo.id, endpoint: dto.endpoint, p256dh: dto.keys.p256dh, auth: dto.keys.auth },
     });
+    const sobrantes = await this.prisma.suscripcionPush.findMany({
+      where: { usuario_id: yo.id },
+      orderBy: { creada_en: 'desc' },
+      skip: MAX_SUSCRIPCIONES,
+      select: { id: true },
+    });
+    if (sobrantes.length) await this.prisma.suscripcionPush.deleteMany({ where: { id: { in: sobrantes.map((x) => x.id) } } });
     return { activas: true };
   }
 

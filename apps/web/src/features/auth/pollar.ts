@@ -120,8 +120,9 @@ export async function firmarMensajePollar(c: PollarClient, mensaje: string): Pro
 /**
  * Firma una transacción (XDR) armada por WorkVille con la wallet de Pollar.
  * Desde la 0.12, Pollar espera que la app confirme cada firma (política «prompt» del panel de Pollar) y,
- * si nadie la escucha, la rechaza. La persona ya confirmó con el botón de WorkVille que dice qué firma:
- * se confirma solo esta misma transacción y cualquier otra pendiente se deja como está.
+ * si nadie la escucha, la rechaza. Antes de llegar aquí, FirmarEnApp le mostró a la persona lo que dice la
+ * transacción (acción, monto y cuentas, leídos del XDR) y ella dijo «Firmar»: se confirma solo esta misma
+ * transacción y cualquier otra pendiente se deja como está.
  */
 export async function firmarTransaccionPollar(c: PollarClient, xdr: string): Promise<string> {
   const quitar = c.onConfirmationRequest((pendientes) => {

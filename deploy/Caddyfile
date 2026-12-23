@@ -18,11 +18,19 @@
 		reverse_proxy api:3000
 	}
 
+	# Archivos de /assets: si no existen, 404 (no la página). Así, después de un despliegue, quien tenía la página
+	# abierta recibe un error claro al pedir un archivo viejo, en vez de HTML con código 200.
+	handle /assets/* {
+		root * /srv
+		# Los archivos que arma Vite llevan un hash en el nombre: se guardan en caché mucho tiempo.
+		@con_hash path_regexp ^/assets/[^/]+-[A-Za-z0-9_-]{8}\.(js|css|woff2?|png|jpe?g|svg|webp)$
+		header @con_hash Cache-Control "public, max-age=31536000, immutable"
+		file_server
+	}
+
 	handle {
 		root * /srv
-		# Los archivos con hash en el nombre se guardan en caché mucho tiempo; index.html nunca.
-		@estaticos path /assets/index-*
-		header @estaticos Cache-Control "public, max-age=31536000, immutable"
+		# index.html nunca se guarda en caché.
 		header /index.html Cache-Control "no-cache"
 		# El service worker de las notificaciones tiene que actualizarse siempre.
 		header /sw.js Cache-Control "no-cache"
@@ -34,6 +42,13 @@
 		X-Content-Type-Options nosniff
 		Referrer-Policy strict-origin-when-cross-origin
 		Permissions-Policy "camera=(), microphone=(), geolocation=()"
+		# Solo HTTPS durante un año (el navegador lo ignora si el sitio se sirve por HTTP).
+		Strict-Transport-Security "max-age=31536000"
+		# Nadie puede mostrar WorkVille dentro de un iframe (clickjacking): la sesión vive en el navegador.
+		X-Frame-Options DENY
+		# Una política mínima que no rompe Pollar, WalletConnect, Mux ni las fuentes. La completa (script-src…) queda
+		# pendiente: hay que probarla con cada servicio encendido.
+		Content-Security-Policy "frame-ancestors 'none'; base-uri 'self'; object-src 'none'"
 		-Server
 	}
 

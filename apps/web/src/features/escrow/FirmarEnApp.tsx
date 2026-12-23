@@ -1,6 +1,6 @@
 import { enlacePagina, esHashValido, type Parte } from '@cryptoville/shared';
 import { useState } from 'react';
-import { api, mensajeDeError } from '../../lib/api';
+import { ErrorApi, api, mensajeDeError } from '../../lib/api';
 import { obtenerConfig } from '../../lib/config';
 import { avisarCambioDeSaldo } from '../rampas/datos';
 import { useEstado } from '../../ui/estado';
@@ -8,12 +8,14 @@ import { Aviso, Copiar } from '../../ui/components/basicos';
 import { Icono } from '../../ui/components/Iconos';
 import { useSesion } from '../auth/sesion';
 import { CanceladoPorUsuario } from '../auth/wallet';
+import { FUNCIONES_QUE_PAGAN, direccionCorta, resumirTransaccion, type ResumenTransaccion } from './resumen-transaccion';
 
-type Etapa = 'listo' | 'armando' | 'firmando' | 'enviando';
+type Etapa = 'listo' | 'armando' | 'confirmando' | 'firmando' | 'enviando';
 
 const TEXTO: Record<Etapa, string> = {
   listo: 'Firmar con mi wallet',
   armando: 'Armando la transacción…',
+  confirmando: 'Revisa lo que vas a firmar',
   firmando: 'Firma en tu wallet…',
   enviando: 'Enviando a la red…',
 };
@@ -56,11 +58,14 @@ export function FirmarEnApp({
   deshabilitado?: boolean;
   onListo: () => void;
 }) {
-  const { walletParaFirmar, firmarTransaccion } = useSesion();
+  const { walletParaFirmar, firmarTransaccion, firmante } = useSesion();
   const { avisar } = useEstado();
   const config = obtenerConfig();
   const [etapa, setEtapa] = useState<Etapa>('listo');
   const [error, setError] = useState<string | null>(null);
+  // Con la cuenta de correo (Pollar) nadie muestra qué se firma: WorkVille lo lee de la transacción y espera el «sí».
+  const [porConfirmar, setPorConfirmar] = useState<{ resumen: ResumenTransaccion | null; responder: (si: boolean) => void } | null>(null);
+  const conCorreo = firmante?.metodo === 'pollar';
 
   const firmar = async () => {
     setError(null);
@@ -74,10 +79,22 @@ export function FirmarEnApp({
       const preparada = await api<{ id: string; xdr: string }>('/transacciones/preparar', {
         cuerpo: { tipo, pedido_id: pedidoId, accion, direccion, ...extra },
       });
+      if (conCorreo) {
+        setEtapa('confirmando');
+        let resumen: ResumenTransaccion | null = null;
+        try {
+          resumen = resumirTransaccion(preparada.xdr, config.passphrase ?? '');
+        } catch {
+          resumen = null;
+        }
+        const si = await new Promise<boolean>((responder) => setPorConfirmar({ resumen, responder }));
+        setPorConfirmar(null);
+        if (!si) throw new CanceladoPorUsuario();
+      }
       setEtapa('firmando');
       const firmada = await firmarTransaccion(preparada.xdr, wallet);
       setEtapa('enviando');
-      await api('/transacciones/enviar', { cuerpo: { id: preparada.id, xdr_firmado: firmada } });
+      await enviarFirmada(preparada.id, firmada);
       avisar(`Listo: ${etiqueta.toLowerCase()} (verificado en la red)`, 'exito', cargando);
       avisarCambioDeSaldo();
       onListo();
@@ -98,12 +115,64 @@ export function FirmarEnApp({
       <button type="button" className="boton boton-primario" disabled={deshabilitado || etapa !== 'listo'} onClick={firmar}>
         <Icono nombre="escudo" /> {etapa === 'listo' ? (texto ?? TEXTO.listo) : TEXTO[etapa]}
       </button>
-      <span className="tenue pequeno">Tu wallet te muestra qué firmas. WorkVille nunca tiene tus llaves.</span>
+      {porConfirmar && <ConfirmarFirma etiqueta={etiqueta} {...porConfirmar} />}
+      <span className="tenue pequeno">
+        {conCorreo ? 'Antes de firmar con tu cuenta de correo, WorkVille te muestra qué vas a firmar.' : 'Tu wallet te muestra qué firmas.'} WorkVille nunca tiene tus
+        llaves.
+      </span>
       {error && <Aviso tipo="peligro">{error}</Aviso>}
       {pedidoId && accion && (tipo === 'paso_v2' || tipo === 'pago_directo') && (
         <FirmarFueraV2 pedidoId={pedidoId} accion={accion} tipo={tipo} etiqueta={etiqueta} extra={extra} deshabilitado={deshabilitado} onListo={onListo} />
       )}
     </div>
+  );
+}
+
+/**
+ * Envía la transacción ya firmada. Si no hubo respuesta o el servidor falló (no un rechazo), la reenvía una vez:
+ * es la misma transacción firmada y la red la incluye una sola vez, así que no hace falta firmar de nuevo.
+ */
+async function enviarFirmada(id: string, xdrFirmado: string): Promise<void> {
+  const enviar = () => api('/transacciones/enviar', { cuerpo: { id, xdr_firmado: xdrFirmado } });
+  try {
+    await enviar();
+  } catch (e) {
+    if (!(e instanceof ErrorApi) || (e.estado !== 0 && e.estado < 500)) throw e;
+    await new Promise((r) => setTimeout(r, 2000));
+    await enviar();
+  }
+}
+
+/** Lo que dice la transacción, leído de ella misma, con los botones para firmarla o no. */
+function ConfirmarFirma({ etiqueta, resumen, responder }: { etiqueta: string; resumen: ResumenTransaccion | null; responder: (si: boolean) => void }) {
+  return (
+    <Aviso tipo="aviso">
+      <p>
+        <strong>Revisa antes de firmar.</strong> Esto es lo que dice la transacción que vas a firmar con tu cuenta de correo:
+      </p>
+      {resumen ? (
+        <ul>
+          <li>{resumen.accion}</li>
+          {resumen.totalUsdc && (
+            <li>
+              {FUNCIONES_QUE_PAGAN.has(resumen.funcion) ? 'Sale de tu cuenta' : 'Monto'}: <strong>{resumen.totalUsdc} USDC</strong>
+            </li>
+          )}
+          {resumen.direcciones.length > 0 && <li>Cuentas: {resumen.direcciones.map(direccionCorta).join(', ')}</li>}
+          <li>Contrato: {direccionCorta(resumen.contrato)}</li>
+        </ul>
+      ) : (
+        <p>{etiqueta}. WorkVille no pudo leer el detalle: si no esperabas esta firma, cancela.</p>
+      )}
+      <div className="fila">
+        <button type="button" className="boton boton-primario" onClick={() => responder(true)}>
+          Firmar
+        </button>
+        <button type="button" className="boton" onClick={() => responder(false)}>
+          Cancelar
+        </button>
+      </div>
+    </Aviso>
   );
 }
 

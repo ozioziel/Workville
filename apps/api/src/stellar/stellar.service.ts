@@ -6,6 +6,9 @@ import { codigoErrorContrato, contratoOrigenDelError, cuentaSinTrustline, hashDe
 
 const espera = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
+/** Segundos que la red acepta una transacción armada para firmar (después vence). La API usa lo mismo para su registro. */
+export const VENCE_TX_SEG = 300;
+
 export type TransaccionConfirmada = rpc.Api.GetSuccessfulTransactionResponse;
 
 /** Error del Stellar Asset Contract cuando la cuenta no tiene trustline del activo. */
@@ -93,7 +96,7 @@ export class StellarService {
     const cuenta = await this.cuenta(fuente);
     const tx = new TransactionBuilder(cuenta, { fee: BASE_FEE, networkPassphrase: this.passphrase })
       .addOperation(new Contract(contrato).call(funcion, ...args))
-      .setTimeout(300)
+      .setTimeout(VENCE_TX_SEG)
       .build();
     let preparada: Transaction;
     try {
@@ -228,7 +231,7 @@ export class StellarService {
     if (!activo) throw new BadRequestException('El token de pago de este servidor no necesita trustline');
     const tx = new TransactionBuilder(await this.cuenta(direccion), { fee: BASE_FEE, networkPassphrase: this.passphrase })
       .addOperation(Operation.changeTrust({ asset: new Asset(activo.codigo, activo.emisor) }))
-      .setTimeout(300)
+      .setTimeout(VENCE_TX_SEG)
       .build();
     return { xdr: tx.toXDR(), activo };
   }

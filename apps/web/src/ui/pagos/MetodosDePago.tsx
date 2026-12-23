@@ -48,6 +48,8 @@ export function MetodosDePago({
               type="button"
               role="radio"
               aria-checked={activo}
+              // Nombre completo para lectores de pantalla (el ícono y la comisión sueltos no se leen bien).
+              aria-label={`${NOMBRE_METODO[m]}, comisión ${porcentajeBps(comisionDeMetodo(m, r))}${m === 'directo' ? ', sin protección' : ''}${disponible ? '' : `, no disponible${motivo ? `: ${motivo}` : ''}`}`}
               disabled={deshabilitado || !disponible}
               title={disponible ? undefined : (motivo ?? 'Disponible cuando el servidor active el contrato v2')}
               className={`metodo metodo-${m} ${activo ? 'activo' : ''}`}

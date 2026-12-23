@@ -1,7 +1,7 @@
 // Pruebas sin red del contrato v2: argumentos, verificación de transacciones y lectura de las fases.
 import { PASSPHRASE } from '@cryptoville/shared';
 import { Account, BASE_FEE, Contract, Keypair, TransactionBuilder, nativeToScVal, scValToNative, xdr } from '@stellar/stellar-sdk';
-import { argumentosCrearV2, fasesDesdeContrato, verificarInvocacionV2 } from '../src/pagos/cadena-v2';
+import { argumentosCrearV2, fasesDesdeContrato, revisarPedidoEnContrato, verificarInvocacionV2 } from '../src/pagos/cadena-v2';
 import { firmaMuxValida, tokenMux } from '../src/videos/videos.module';
 import { arg, invocacionDe } from '../src/stellar/cadena';
 import { createHmac, generateKeyPairSync, createVerify } from 'node:crypto';
@@ -96,6 +96,28 @@ describe('lectura de las fases del contrato', () => {
       { fecha_limite: 1_800_600_000n, monto: 70_000_000n },
     ]);
     expect(nativeToScVal).toBeDefined();
+  });
+});
+
+describe('pedido del contrato contra lo acordado (pago falso)', () => {
+  const fase = (monto: bigint, fecha_limite: bigint) => ({ monto, fecha_limite, estado: ['EnCurso'], entregada_en: 0n, huella: new Uint8Array(32), cambios: 0, disputa_desde: 0n, ganador: ['Ninguno'] });
+  const acordado = { walletsCliente: [cliente], walletsProveedor: [proveedor], plan };
+  const bueno = { cliente, proveedor, fases: [fase(30_000_000n, 1_800_000_000n), fase(70_000_000n, 1_800_600_000n)] };
+
+  it('acepta el pedido acordado, también con fechas corridas hacia adelante', () => {
+    expect(revisarPedidoEnContrato(bueno, acordado)).toBeNull();
+    const corrido = { ...bueno, fases: [fase(30_000_000n, 1_800_259_200n), fase(70_000_000n, 1_800_859_200n)] };
+    expect(revisarPedidoEnContrato(corrido, acordado)).toBeNull();
+  });
+
+  it('rechaza otro proveedor, otro cliente, otros montos, otras fases o fechas anteriores', () => {
+    const otraWallet = Keypair.random().publicKey();
+    expect(revisarPedidoEnContrato({ ...bueno, proveedor: otraWallet }, acordado)).toMatch(/proveedor/);
+    expect(revisarPedidoEnContrato({ ...bueno, cliente: otraWallet }, acordado)).toMatch(/cliente/);
+    expect(revisarPedidoEnContrato({ ...bueno, fases: [fase(1n, 1_800_000_000n), fase(70_000_000n, 1_800_600_000n)] }, acordado)).toMatch(/monto de la fase 1/);
+    expect(revisarPedidoEnContrato({ ...bueno, fases: [fase(100_000_000n, 1_800_600_000n)] }, acordado)).toMatch(/número de fases/);
+    expect(revisarPedidoEnContrato({ ...bueno, fases: [fase(30_000_000n, 1_700_000_000n), fase(70_000_000n, 1_800_600_000n)] }, acordado)).toMatch(/fecha de la fase 1/);
+    expect(revisarPedidoEnContrato(bueno, { ...acordado, plan: [] })).toMatch(/número de fases/);
   });
 });
 

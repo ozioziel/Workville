@@ -24,7 +24,7 @@ import {
   Max,
   Min,
 } from 'class-validator';
-import { SesionGuard } from '../common/sesion.guard';
+import { PermitirSuspendido, SesionGuard } from '../common/sesion.guard';
 import { serializar } from '../common/serializar';
 import { UsuarioActual } from '../common/usuario-actual';
 import { EscrowService } from '../escrow/escrow.service';
@@ -160,11 +160,13 @@ export class OrdersController {
   }
 
   /** Registra un paso hecho en Stellar Lab (con el hash de la transacción). */
+  @PermitirSuspendido()
   @Post(':id/pasos')
   async paso(@UsuarioActual() yo: Usuario, @Param('id', ParseUUIDPipe) id: string, @Body() dto: PasoDto) {
     return serializar(await this.escrow.declarar(yo, id, dto));
   }
 
+  @PermitirSuspendido()
   @Post(':id/pasos/:pasoId/verificar')
   @HttpCode(200)
   async verificar(
@@ -176,6 +178,7 @@ export class OrdersController {
   }
 
   /** Chat del pedido (la web lo recibe en vivo con Supabase Realtime). */
+  @PermitirSuspendido()
   @Post(':id/mensajes')
   async mensaje(@UsuarioActual() yo: Usuario, @Param('id', ParseUUIDPipe) id: string, @Body() dto: MensajeDto) {
     const { pedido, rol } = await this.orders.cargarVisible(id, yo);

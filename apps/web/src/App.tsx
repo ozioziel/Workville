@@ -32,6 +32,7 @@ import { Avatar } from './ui/components/basicos';
 import { Icono, LogoIcono } from './ui/components/Iconos';
 import { Joystick } from './ui/components/Joystick';
 import { Panel } from './ui/components/Panel';
+import { LimiteDeError } from './ui/components/LimiteDeError';
 import { ProveedorEstado, useEstado, type PanelAbierto } from './ui/estado';
 import { portadaDe } from './ui/villas';
 import { esEnlaceDirecto, type AccionPortada } from './ui/portada/fases';
@@ -612,10 +613,13 @@ function Pueblo() {
           onCerrar={panel.tipo === 'bienvenida' ? cerrarBienvenida : cerrar}
           onAtras={puedeVolver ? atras : undefined}
         >
-          {contenidoPanel(panel, cerrarBienvenida, villa, pendientesLegales, () => {
-            setPendientesLegales([]);
-            cerrar();
-          })}
+          {/* Un error dentro de un panel no tumba la villa: se muestra un aviso con «Reintentar» dentro del panel. */}
+          <LimiteDeError key={claveDePanel(panel)}>
+            {contenidoPanel(panel, cerrarBienvenida, villa, pendientesLegales, () => {
+              setPendientesLegales([]);
+              cerrar();
+            })}
+          </LimiteDeError>
         </Panel>
       )}
 
@@ -765,6 +769,15 @@ function tituloPanel(p: PanelAbierto, locales: LocalDelPueblo[], villa: Barrio):
       return 'Reportar';
     case 'avisos-config':
       return 'Avisos y bloqueos';
+  }
+}
+
+/** Clave del límite de error: al cambiar de panel (u otro pedido, otro perfil…), el error anterior se olvida. */
+function claveDePanel(p: PanelAbierto): string {
+  try {
+    return JSON.stringify(p);
+  } catch {
+    return p.tipo;
   }
 }
 

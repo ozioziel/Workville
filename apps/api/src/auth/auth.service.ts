@@ -91,26 +91,48 @@ export class AuthService {
    * Obtiene (o crea) la cuenta de Supabase Auth de la wallet de la cuenta y devuelve una sesión.
    * Si la cuenta es nueva, su wallet queda como "de la cuenta" y "para cobrar".
    */
+  /** Id de la cuenta de Supabase Auth de una wallet, si ya existe (por la fila de `usuarios` o por su correo). */
+  private async idDeCuenta(direccion: string, correo: string): Promise<string | null> {
+    const usuario = await this.prisma.usuario.findUnique({ where: { direccion }, select: { id: true } });
+    if (usuario) return usuario.id;
+    try {
+      const filas = await this.prisma.$queryRaw<{ id: string }[]>`select id::text as id from auth.users where lower(email) = lower(${correo}) limit 1`;
+      return filas[0]?.id ?? null;
+    } catch (e) {
+      this.log.warn(`No se pudo buscar la cuenta de ${direccion} en auth.users: ${String(e)}`);
+      return null;
+    }
+  }
+
   async emitirSesion(direccion: string, metodo: MetodoEntrada = 'wallet'): Promise<SesionEmitida> {
     const credenciales = { email: this.correoDe(direccion), password: this.contrasenaDe(direccion) };
     const cliente = this.supabase.publico();
 
     let inicio = await cliente.auth.signInWithPassword(credenciales);
+    let restablecida = false;
     if (inicio.error) {
-      const creado = await this.supabase.admin.auth.admin.createUser({
-        ...credenciales,
-        email_confirm: true,
-        app_metadata: { direccion },
-      });
-      if (creado.error) {
-        this.log.error(`No se pudo crear la cuenta de ${direccion}: ${creado.error.message}`);
+      // La firma de la wallet ya se verificó. Si la cuenta existe pero su contraseña no es la derivada (alguien con una
+      // sesión robada pudo cambiarla con updateUser y dejar afuera a la persona), se vuelve a fijar. Si no existe, se crea.
+      const id = await this.idDeCuenta(direccion, credenciales.email);
+      const r = id
+        ? await this.supabase.admin.auth.admin.updateUserById(id, { email: credenciales.email, password: credenciales.password, email_confirm: true })
+        : await this.supabase.admin.auth.admin.createUser({ ...credenciales, email_confirm: true, app_metadata: { direccion } });
+      if (r.error) {
+        this.log.error(`No se pudo ${id ? 'restablecer' : 'crear'} la cuenta de ${direccion}: ${r.error.message}`);
         throw new InternalServerErrorException('No se pudo crear tu cuenta, intenta de nuevo');
       }
+      restablecida = Boolean(id);
       inicio = await cliente.auth.signInWithPassword(credenciales);
     }
     if (inicio.error || !inicio.data.session) {
       this.log.error(`No se pudo iniciar sesión para ${direccion}: ${inicio.error?.message}`);
       throw new InternalServerErrorException('No se pudo iniciar tu sesión, intenta de nuevo');
+    }
+    if (restablecida) {
+      // Las sesiones que quedaron abiertas con la contraseña cambiada se cierran: solo sigue la de quien firmó.
+      this.log.warn(`Se restableció el acceso de ${direccion}: su contraseña no era la derivada`);
+      const { error } = await this.supabase.admin.auth.admin.signOut(inicio.data.session.access_token, 'others');
+      if (error) this.log.warn(`No se pudieron cerrar las otras sesiones de ${direccion}: ${error.message}`);
     }
 
     const { session, user } = inicio.data;

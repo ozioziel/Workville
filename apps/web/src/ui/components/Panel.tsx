@@ -32,14 +32,30 @@ export function Panel({
   children: ReactNode;
 }) {
   const ref = useRef<HTMLElement>(null);
+  // onCerrar cambia en cada render del padre: se guarda en una ref para no volver a correr el efecto.
+  // Antes, cada vez que el padre se redibujaba (por ejemplo, con un aviso en vivo), el panel se llevaba el foco
+  // y quien estaba escribiendo perdía el cursor.
+  const alCerrar = useRef(onCerrar);
+  alCerrar.current = onCerrar;
   useEffect(() => {
     ref.current?.focus();
     const alPresionar = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') onCerrar();
+      if (e.key !== 'Escape' || e.defaultPrevented) return;
+      // Con texto escrito en un campo, el primer Escape solo sale del campo: así no se pierde lo escrito sin querer.
+      const activo = document.activeElement;
+      const escrito =
+        (activo instanceof HTMLInputElement || activo instanceof HTMLTextAreaElement) && activo.value.trim() !== ''
+          ? true
+          : activo instanceof HTMLElement && activo.isContentEditable && (activo.textContent ?? '').trim() !== '';
+      if (escrito && ref.current?.contains(activo)) {
+        ref.current.focus();
+        return;
+      }
+      alCerrar.current();
     };
     window.addEventListener('keydown', alPresionar);
     return () => window.removeEventListener('keydown', alPresionar);
-  }, [onCerrar]);
+  }, []);
 
   const atras = onAtras && (
     <button type="button" className="boton-icono" onClick={onAtras} aria-label="Volver">

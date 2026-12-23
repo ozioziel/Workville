@@ -1,6 +1,6 @@
 import type { Local, MetodoEntrada, Usuario } from '@cryptoville/shared';
 import { createContext, useCallback, useContext, useEffect, useMemo, useState, type ReactNode } from 'react';
-import { api } from '../../lib/api';
+import { ErrorApi, api } from '../../lib/api';
 import { obtenerConfig, servicios } from '../../lib/config';
 import { supabase } from '../../lib/supabase';
 import { firmanteDesdeSecreta, firmarTransaccionLocal } from './firma-local';
@@ -116,14 +116,28 @@ export function ProveedorSesion({ children }: { children: ReactNode }) {
       setLocales([]);
       return;
     }
-    try {
-      const yo = await api<{ usuario: Usuario; local: Local | null; locales?: Local[] }>('/yo');
-      setUsuario(yo.usuario);
-      setLocales(yo.locales ?? (yo.local ? [yo.local] : []));
-    } catch {
-      await supabase().auth.signOut();
-      setUsuario(null);
-      setLocales([]);
+    // Solo se cierra la sesión si la API ya no la acepta (401). Un error de red o del servidor (502, sin internet,
+    // un despliegue) no saca a nadie: se reintenta un par de veces y, si sigue fallando, se deja todo como estaba.
+    for (let intento = 0; ; intento++) {
+      try {
+        const yo = await api<{ usuario: Usuario; local: Local | null; locales?: Local[] }>('/yo');
+        setUsuario(yo.usuario);
+        setLocales(yo.locales ?? (yo.local ? [yo.local] : []));
+        return;
+      } catch (e) {
+        if (e instanceof ErrorApi && e.estado === 401) {
+          // «local»: cierra esta pestaña sin revocar la sesión en el servidor (la API ya la rechazó).
+          await supabase().auth.signOut({ scope: 'local' });
+          setUsuario(null);
+          setLocales([]);
+          return;
+        }
+        if (intento >= 2) {
+          console.warn('No se pudo cargar tu cuenta:', e);
+          return;
+        }
+        await new Promise((r) => setTimeout(r, 1500 * (intento + 1)));
+      }
     }
   }, []);
 

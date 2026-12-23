@@ -18,7 +18,7 @@ import type { xdr } from '@stellar/stellar-sdk';
 import { IsIn, IsInt, IsOptional, IsString, IsUUID, Length, Matches, Max, Min, ValidateIf } from 'class-validator';
 import { PagosService, type DatosPasoV2, type ResultadoDisputa } from '../pagos/pagos.service';
 import type { FuncionV2 } from '@cryptoville/shared';
-import { SesionGuard } from '../common/sesion.guard';
+import { PermitirSuspendido, SesionGuard, exigirNoSuspendido } from '../common/sesion.guard';
 import { serializar } from '../common/serializar';
 import { UsuarioActual } from '../common/usuario-actual';
 import { CONFIGURACION, type Configuracion } from '../config/configuracion';
@@ -29,12 +29,15 @@ import type { Parte, Usuario } from '../generated/prisma/client';
 import { OrdersService, type PedidoCompleto } from '../orders/orders.service';
 import { PrismaService } from '../prisma/prisma.service';
 import { arg, hashDe, transaccionDeXdr } from '../stellar/cadena';
-import { StellarService, type ParteConTrustline } from '../stellar/stellar.service';
+import { StellarService, VENCE_TX_SEG, type ParteConTrustline } from '../stellar/stellar.service';
 import { direccionesDe } from '../stellar/verificador.service';
 import { esWalletDe, walletParaCobrar } from '../wallets/wallets.module';
 
-/** Minutos que dura una transacción armada antes de tener que pedir otra. */
-const VIGENCIA_MIN = 10;
+/**
+ * Cuánto dura una transacción armada antes de tener que pedir otra: lo mismo que la red la acepta (antes la API
+ * decía 10 minutos y la red la rechazaba a los 5, con un error confuso).
+ */
+const VIGENCIA_MS = VENCE_TX_SEG * 1000;
 
 /** Quién tiene que activar USDC (trustline) para cada pago, y qué hacer si le falta. */
 const TRUSTLINE = {
@@ -150,7 +153,14 @@ export class TransaccionesService {
   ) {}
 
   async prepararPaso(yo: Usuario, dto: PrepararPasoDto) {
-    if (dto.tipo === 'pago_local') return this.prepararPagoLocal(yo, dto.direccion);
+    // Una cuenta suspendida termina lo que ya está pagado, pero no paga nada nuevo. Se frena aquí, al armar la
+    // transacción, y no al registrarla: si igual paga desde Stellar Lab, el dinero ya está en la red y se registra.
+    const pagoNuevo = dto.tipo === 'pago_directo' || ((dto.tipo === 'paso_pedido' || dto.tipo === 'paso_v2') && dto.accion === 'crear_pedido');
+    if (pagoNuevo) exigirNoSuspendido(yo, 'pagar un pedido nuevo');
+    if (dto.tipo === 'pago_local') {
+      exigirNoSuspendido(yo, 'pagar un local');
+      return this.prepararPagoLocal(yo, dto.direccion);
+    }
     if (dto.tipo === 'retiro_rampa') return this.prepararRetiro(yo, dto.rampa_id!, dto.direccion);
     if (dto.tipo !== 'paso_pedido') return this.prepararV2(yo, dto);
     if (!this.stellar.armaTransacciones || !this.config.stellar.contratoId) {
@@ -183,7 +193,7 @@ export class TransaccionesService {
         hash,
         xdr: sinFirmar,
         datos: { ...datos },
-        expira_en: new Date(Date.now() + VIGENCIA_MIN * 60_000),
+        expira_en: new Date(Date.now() + VIGENCIA_MS),
       },
     });
     return { id: preparada.id, xdr: sinFirmar, red: this.config.stellar.red, passphrase: this.stellar.passphrase, funcion: FUNCION_CONTRATO[accion] };
@@ -211,7 +221,7 @@ export class TransaccionesService {
         hash,
         xdr: sinFirmar,
         datos: { precio },
-        expira_en: new Date(Date.now() + VIGENCIA_MIN * 60_000),
+        expira_en: new Date(Date.now() + VIGENCIA_MS),
       },
     });
     return { id: preparada.id, xdr: sinFirmar, red, passphrase: this.stellar.passphrase, funcion: 'transfer' };
@@ -234,7 +244,7 @@ export class TransaccionesService {
         hash,
         xdr: sinFirmar,
         datos: { rampa_id: rampaId },
-        expira_en: new Date(Date.now() + VIGENCIA_MIN * 60_000),
+        expira_en: new Date(Date.now() + VIGENCIA_MS),
       },
     });
     return { id: preparada.id, xdr: sinFirmar, red, passphrase: this.stellar.passphrase, funcion: 'transfer' };
@@ -271,7 +281,7 @@ export class TransaccionesService {
         hash,
         xdr: sinFirmar,
         datos: { ...datos, vencimiento: esVencimiento },
-        expira_en: new Date(Date.now() + VIGENCIA_MIN * 60_000),
+        expira_en: new Date(Date.now() + VIGENCIA_MS),
       },
     });
     return { id: preparada.id, xdr: sinFirmar, red: this.config.stellar.red, passphrase: this.stellar.passphrase, funcion };
@@ -281,7 +291,9 @@ export class TransaccionesService {
     const preparada = await this.prisma.transaccionPreparada.findUnique({ where: { id: dto.id } });
     if (!preparada || preparada.usuario_id !== yo.id) throw new NotFoundException('No encontramos esa transacción; vuelve a intentar');
     if (preparada.usada_en) throw new ConflictException('Esa transacción ya se envió');
-    if (preparada.expira_en < new Date()) throw new BadRequestException('Pasó demasiado tiempo: vuelve a intentar para armar otra transacción');
+    if (preparada.expira_en < new Date()) {
+      throw new BadRequestException(`Pasaron más de ${Math.round(VENCE_TX_SEG / 60)} minutos y la transacción venció en la red: vuelve a intentar para armar otra`);
+    }
 
     let hash: string;
     try {
@@ -296,7 +308,16 @@ export class TransaccionesService {
 
     const marcada = await this.prisma.transaccionPreparada.updateMany({ where: { id: preparada.id, usada_en: null }, data: { usada_en: new Date() } });
     if (marcada.count !== 1) throw new ConflictException('Esa transacción ya se envió');
-    const confirmada = await this.stellar.enviar(dto.xdr_firmado);
+    let confirmada: Awaited<ReturnType<StellarService['enviar']>>;
+    try {
+      confirmada = await this.stellar.enviar(dto.xdr_firmado);
+    } catch (e) {
+      // Si el envío falla (RPC caído, se cortó la espera), la misma transacción firmada se puede volver a mandar sin
+      // firmar otra vez: la red la incluye una sola vez (mismo hash y mismo número de secuencia). Por eso se libera
+      // la marca. Si en realidad sí entró, el reenvío falla en la red y el sincronizador registra el paso.
+      await this.prisma.transaccionPreparada.updateMany({ where: { id: preparada.id }, data: { usada_en: null } });
+      throw e;
+    }
 
     switch (preparada.tipo) {
       case 'paso_pedido': {
@@ -386,6 +407,8 @@ export class TransaccionesService {
 
 @Controller('transacciones')
 @UseGuards(SesionGuard)
+// Una cuenta suspendida puede firmar los pasos de sus pedidos ya pagados; lo nuevo lo frena prepararPaso.
+@PermitirSuspendido()
 export class TransaccionesController {
   constructor(private readonly transacciones: TransaccionesService) {}
 

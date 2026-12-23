@@ -147,8 +147,17 @@ export class ModeracionService {
     await this.avisos.crear(
       usuarioId,
       'reporte_resuelto',
-      'Tu cuenta fue suspendida por un reporte. Tus pedidos con dinero en garantía siguen en el contrato. Escríbenos desde «Enviar comentarios».',
+      'Tu cuenta fue suspendida por un reporte. Puedes terminar tus pedidos que ya están pagados (entregar, liberar, disputar y el chat). Escríbenos desde «Enviar comentarios».',
     );
+  }
+
+  /** Levanta la suspensión: la cuenta vuelve a funcionar y sus locales sin archivar vuelven a verse. */
+  async reactivar(usuarioId: string): Promise<void> {
+    const r = await this.prisma.usuario.updateMany({ where: { id: usuarioId, suspendido: true }, data: { suspendido: false } });
+    if (r.count !== 1) throw new ConflictException('Esa cuenta no está suspendida');
+    // Al suspender se apagan todos sus locales; un local solo queda apagado por eso o por estar archivado.
+    await this.prisma.local.updateMany({ where: { usuario_id: usuarioId, archivado_en: null }, data: { activo: true } });
+    await this.avisos.crear(usuarioId, 'reporte_resuelto', 'El equipo levantó la suspensión de tu cuenta. Tus locales vuelven a verse; tus «Se busca» cancelados no se reabren solos.');
   }
 }
 
@@ -202,7 +211,7 @@ export class ModeracionController {
 }
 
 /** Panel del equipo: la cola de reportes. */
-@Controller('arbitro/reportes')
+@Controller('arbitro')
 @UseGuards(SesionGuard)
 @SoloArbitro()
 export class ReportesEquipoController {
@@ -212,7 +221,7 @@ export class ReportesEquipoController {
     private readonly avisos: AvisosService,
   ) {}
 
-  @Get()
+  @Get('reportes')
   async lista() {
     const reportes = await this.prisma.reporte.findMany({
       orderBy: [{ estado: 'asc' }, { creado_en: 'desc' }],
@@ -225,7 +234,16 @@ export class ReportesEquipoController {
     return serializar(reportes);
   }
 
-  @Post(':id/resolver')
+  /** Levantar la suspensión de una cuenta (por ejemplo, si el reporte era un error). */
+  @Post('personas/:usuarioId/reactivar')
+  @HttpCode(200)
+  async reactivar(@UsuarioActual() yo: Usuario, @Param('usuarioId', ParseUUIDPipe) usuarioId: string) {
+    if (usuarioId === yo.id) throw new ForbiddenException('No puedes levantar tu propia suspensión');
+    await this.moderacion.reactivar(usuarioId);
+    return { reactivada: true };
+  }
+
+  @Post('reportes/:id/resolver')
   @HttpCode(200)
   async resolver(@UsuarioActual() yo: Usuario, @Param('id', ParseUUIDPipe) id: string, @Body() dto: ResolverReporteDto) {
     const reporte = await this.prisma.reporte.findUnique({ where: { id } });

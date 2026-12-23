@@ -100,7 +100,14 @@ export class ServicesController {
     @Param('id', ParseUUIDPipe) id: string,
     @Body() dto: ServicioParcialDto,
   ) {
-    await this.servicioPropio(yo, id);
+    const actual = await this.servicioPropio(yo, id);
+    // El servicio que nace al aceptar una propuesta de «Se busca» es el registro de ese trato: ni se edita ni se publica.
+    if (actual.busqueda_id) throw new ConflictException('Este servicio nació de un «Se busca»: no se edita ni se publica en tu local');
+    // Volver a activar un servicio cuenta para el tope, igual que crear uno.
+    if (dto.activo === true && !actual.activo) {
+      const cantidad = await this.prisma.servicio.count({ where: { local_id: actual.local_id, activo: true } });
+      if (cantidad >= MAX_SERVICIOS_POR_LOCAL) throw new ConflictException(`Un local puede tener hasta ${MAX_SERVICIOS_POR_LOCAL} servicios activos`);
+    }
     const servicio = await this.prisma.servicio.update({
       where: { id },
       data: {

@@ -156,7 +156,10 @@ function AntesDePagar({ pedido, rol, metodo, fases, onListo }: { pedido: PedidoD
   const [plan, setPlan] = useState<PlanFase[]>(() => aPlan(fases));
   const [comentario, setComentario] = useState('');
   const [error, setError] = useState<string | null>(null);
-  useEffect(() => setPlan(aPlan(fases)), [fases]);
+  // Cada aviso en vivo vuelve a leer las fases (un arreglo nuevo con lo mismo). Lo que el proveedor está editando
+  // solo se reemplaza si el plan guardado cambió de verdad; antes se borraba a la mitad de escribirlo.
+  const planGuardado = useMemo(() => JSON.stringify(aPlan(fases)), [fases]);
+  useEffect(() => setPlan(JSON.parse(planGuardado) as PlanFase[]), [planGuardado]);
   // Si una fecha del plan aceptado pasó sin que se pagara, el contrato ya no lo acepta: el proveedor lo corrige.
   const fechaPasada = metodo === 'etapas' && Boolean(pedido.plan_aceptado_en) && fases.some((f) => Date.parse(f.fecha_limite) <= Date.now());
   const pendiente = metodo === 'etapas' && (!pedido.plan_aceptado_en || fechaPasada);

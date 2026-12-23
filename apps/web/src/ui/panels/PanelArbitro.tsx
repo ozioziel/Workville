@@ -159,10 +159,25 @@ function Reportes() {
   if (!reportes.length) return <p className="tenue">No llegó ningún reporte.</p>;
 
   const resolver = async (r: ReporteEquipo, accion: 'descartar' | 'ocultar' | 'suspender') => {
-    if (accion === 'suspender' && !window.confirm(`¿Suspender la cuenta de ${r.denunciado?.nombre}? Sus locales y «Se busca» dejan de verse.`)) return;
+    if (
+      accion === 'suspender' &&
+      !window.confirm(`¿Suspender la cuenta de ${r.denunciado?.nombre}? Sus locales y «Se busca» dejan de verse; sus pedidos ya pagados los puede terminar.`)
+    )
+      return;
     try {
       await api(`/arbitro/reportes/${r.id}/resolver`, { cuerpo: { accion, resolucion: resolucion[r.id] ?? '' } });
       avisar('Reporte revisado', 'exito');
+      await cargar();
+    } catch (e) {
+      avisar(mensajeDeError(e), 'error');
+    }
+  };
+
+  const reactivar = async (persona: { id: string; nombre: string }) => {
+    if (!window.confirm(`¿Levantar la suspensión de ${persona.nombre}? Sus locales vuelven a verse.`)) return;
+    try {
+      await api(`/arbitro/personas/${persona.id}/reactivar`, { cuerpo: {} });
+      avisar('Suspensión levantada', 'exito');
       await cargar();
     } catch (e) {
       avisar(mensajeDeError(e), 'error');
@@ -217,6 +232,13 @@ function Reportes() {
             <span className="tenue pequeno">
               {r.estado === 'descartado' ? 'Descartado' : 'Resuelto'}: {r.resolucion}
             </span>
+          )}
+          {r.denunciado?.suspendido && (
+            <div className="fila">
+              <button type="button" className="boton boton-mini" onClick={() => reactivar(r.denunciado!)}>
+                Levantar la suspensión
+              </button>
+            </div>
           )}
         </li>
       ))}
