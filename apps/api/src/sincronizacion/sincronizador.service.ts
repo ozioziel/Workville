@@ -12,6 +12,14 @@ import { StellarService } from '../stellar/stellar.service';
 const CADA_MS = 30_000;
 const PAGINAS_POR_CICLO = 5;
 const POR_PAGINA = 100;
+/** Intentos de aplicar un evento antes de saltarlo. */
+const MAX_REINTENTOS = 5;
+
+/** ¿El RPC rechazó el pedido de eventos porque el cursor ya no está en lo que guarda la red? */
+export function esCursorFueraDeRango(e: unknown): boolean {
+  const texto = e instanceof Error ? e.message : typeof e === 'object' && e && 'message' in e ? String((e as { message: unknown }).message) : String(e);
+  return /cursor|oldest ledger|ledger range|out of range|retention/i.test(texto);
+}
 
 /** Función del contrato v1 → acción de la app. */
 const ACCION_DE_FUNCION = Object.fromEntries(
@@ -63,6 +71,9 @@ export class SincronizadorService implements OnApplicationBootstrap, OnModuleDes
     if (this.temporizador) clearInterval(this.temporizador);
   }
 
+  /** Veces seguidas que falló cada evento: después de MAX_REINTENTOS se salta y queda como error en el registro. */
+  private readonly fallos = new Map<string, number>();
+
   async ciclo(): Promise<void> {
     if (this.ocupado) return;
     this.ocupado = true;
@@ -88,29 +99,47 @@ export class SincronizadorService implements OnApplicationBootstrap, OnModuleDes
       try {
         r = await this.stellar.eventos(contrato, desde, POR_PAGINA);
       } catch (e) {
-        // El cursor es más viejo de lo que guarda la red: se vuelve a empezar desde el último ledger.
-        if ('cursor' in desde) {
+        // Solo si la red dice que el cursor quedó fuera de lo que guarda se salta al último ledger (los eventos de en
+        // medio se pierden; los pedidos v2 los cubre el mantenimiento). Cualquier otro error (red caída, 429, 503…)
+        // deja el cursor donde estaba y se reintenta en el próximo ciclo.
+        if ('cursor' in desde && esCursorFueraDeRango(e)) {
+          this.log.error(`El cursor de ${clave} quedó fuera de lo que guarda la red: se salta al último ledger y pueden faltar eventos`);
           desde = { ledger: await this.stellar.ultimoLedger() };
           continue;
         }
         throw e;
       }
+      let ultimo: string | null = null;
       for (const evento of r.events) {
-        if (!evento.inSuccessfulContractCall) continue;
-        try {
-          await aplicar(evento);
-        } catch (e) {
-          this.log.warn(`Evento ${evento.id} sin aplicar: ${String((e as Error).message).slice(0, 160)}`);
+        if (evento.inSuccessfulContractCall) {
+          try {
+            await aplicar(evento);
+            this.fallos.delete(evento.id);
+          } catch (e) {
+            const veces = (this.fallos.get(evento.id) ?? 0) + 1;
+            const motivo = String((e as Error).message).slice(0, 160);
+            if (veces < MAX_REINTENTOS) {
+              // El cursor queda justo antes de este evento y el próximo ciclo lo vuelve a intentar (aplicar es
+              // idempotente: revisa si el hash ya está registrado).
+              this.fallos.set(evento.id, veces);
+              this.log.warn(`Evento ${evento.id} sin aplicar (intento ${veces} de ${MAX_REINTENTOS}): ${motivo}`);
+              if (ultimo) await this.guardarCursor(clave, ultimo, evento.ledger);
+              return;
+            }
+            this.fallos.delete(evento.id);
+            this.log.error(`Evento ${evento.id} (tx ${evento.txHash}) se salta después de ${veces} intentos: ${motivo}`);
+          }
         }
+        ultimo = evento.id;
       }
-      await this.prisma.sincronizacionCadena.upsert({
-        where: { clave },
-        update: { cursor: r.cursor, ledger: r.latestLedger },
-        create: { clave, cursor: r.cursor, ledger: r.latestLedger },
-      });
+      await this.guardarCursor(clave, r.cursor, r.latestLedger);
       if (r.events.length < POR_PAGINA) return;
       desde = { cursor: r.cursor };
     }
+  }
+
+  private async guardarCursor(clave: string, cursor: string, ledger: number): Promise<void> {
+    await this.prisma.sincronizacionCadena.upsert({ where: { clave }, update: { cursor, ledger }, create: { clave, cursor, ledger } });
   }
 
   private async sincronizarV1(contrato: string): Promise<void> {
