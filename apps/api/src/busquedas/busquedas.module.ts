@@ -285,11 +285,17 @@ export class BusquedasService {
     const { busqueda, proveedor } = propuesta;
     if (busqueda.autor_id !== yo.id) throw new ForbiddenException('Solo quien publicó el «Se busca» elige una propuesta');
     if (busqueda.estado !== 'abierta') throw new ConflictException('Este «Se busca» ya está cerrado');
+    if (busqueda.fecha_limite.getTime() <= Date.now()) throw new ConflictException('Este «Se busca» ya venció: publícalo otra vez con una fecha nueva');
     if (propuesta.estado !== 'enviada') throw new ConflictException('Esa propuesta ya no está disponible');
+    // Lo mismo que al pedir un servicio: si una de las dos personas bloqueó a la otra, no nace un pedido entre ellas.
+    await this.moderacion.exigirSinBloqueo(yo.id, proveedor.id);
     const local: Local | null = propuesta.local ?? (await this.locales.principal(proveedor.id));
     if (!local || !local.activo) throw new ConflictException('Ese proveedor ya no tiene su local abierto');
     const contrato = this.pagos.contratoPara(metodo);
     const monto = formatoUsdc(String(propuesta.monto_usdc));
+    // El tope por pedido del contrato v2 (por etapas ya lo revisa validarPlanConMonto). Sin esto, el pedido nacía
+    // aceptado y recién fallaba al pagar.
+    if (contrato === 'v2' && metodo !== 'etapas') this.pagos.exigirTope(monto);
     const plan = (propuesta.plan as unknown as PlanFase[] | null) ?? null;
     if (metodo === 'etapas') {
       if (!plan?.length) throw new ConflictException('Esta propuesta no trae un plan de fases: elige otro método o pídele que lo agregue');
