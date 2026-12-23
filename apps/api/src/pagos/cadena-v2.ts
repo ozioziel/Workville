@@ -105,6 +105,31 @@ interface FaseLeida {
   ganador: unknown;
 }
 
+/** Lo acordado en WorkVille, para compararlo con lo que guarda el contrato. */
+export interface PedidoAcordado {
+  walletsCliente: readonly string[];
+  walletsProveedor: readonly string[];
+  plan: readonly FaseEnContrato[];
+}
+
+/**
+ * Revisa que el pedido leído del contrato sea el acordado: mismas partes, mismas fases, mismos montos y fechas que no
+ * sean anteriores a las del plan (el contrato solo las corre hacia adelante, con pedir_cambios o una disputa).
+ * Cualquiera puede crear en el contrato un pedido con un número que todavía no se pagó: sin esta revisión, un pedido de
+ * 1 stroop a otra wallet dejaría el pedido de WorkVille como pagado.
+ */
+export function revisarPedidoEnContrato(enCadena: { cliente?: unknown; proveedor?: unknown; fases: readonly FaseLeida[] }, acordado: PedidoAcordado): string | null {
+  if (typeof enCadena.cliente !== 'string' || !acordado.walletsCliente.includes(enCadena.cliente)) return 'el cliente no es una wallet de quien hizo el pedido';
+  if (typeof enCadena.proveedor !== 'string' || !acordado.walletsProveedor.includes(enCadena.proveedor)) return 'el proveedor no es la wallet del proveedor';
+  if (!acordado.plan.length || enCadena.fases.length !== acordado.plan.length) return 'el número de fases no coincide con el plan';
+  for (const [i, f] of acordado.plan.entries()) {
+    const c = enCadena.fases[i];
+    if (BigInt(c.monto) !== f.monto) return `el monto de la fase ${i + 1} no coincide con el plan`;
+    if (BigInt(c.fecha_limite) < f.fechaLimiteSeg) return `la fecha de la fase ${i + 1} es anterior a la acordada`;
+  }
+  return null;
+}
+
 export interface EstadoFaseApp {
   estado: EstadoFase;
   fecha_limite: Date;

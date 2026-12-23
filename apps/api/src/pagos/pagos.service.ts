@@ -34,7 +34,9 @@ import {
 import { rpc, type xdr } from '@stellar/stellar-sdk';
 import { createHash, randomUUID } from 'node:crypto';
 import { AvisosService } from '../avisos/avisos.service';
+import { exigirNoSuspendido } from '../common/sesion.guard';
 import { CONFIGURACION, type Configuracion } from '../config/configuracion';
+import { KycService } from '../kyc/kyc.module';
 import type { AccionPedido, Fase, Prisma, TipoAviso, Usuario } from '../generated/prisma/client';
 import { OrdersService, type PedidoCompleto } from '../orders/orders.service';
 import { PrismaService } from '../prisma/prisma.service';
@@ -44,7 +46,11 @@ import { direccionesDe } from '../stellar/verificador.service';
 import { SupabaseService } from '../supabase/supabase.service';
 import { VideosService } from '../videos/videos.module';
 import { walletParaCobrar } from '../wallets/wallets.module';
-import { argumentosCrearV2, fasesDesdeContrato, verificarInvocacionV2, type FaseEnContrato } from './cadena-v2';
+import { argumentosCrearV2, fasesDesdeContrato, revisarPedidoEnContrato, verificarInvocacionV2, type FaseEnContrato } from './cadena-v2';
+
+/** Textos que deja el sincronizador cuando registra una disputa o una resolución sin saber el motivo ni la decisión. */
+const DISPUTA_SIN_MOTIVO = 'Disputa abierta directo en el contrato.';
+const RESUELTA_SIN_DECISION = 'Resuelta directo en el contrato.';
 
 const sha256 = (datos: string | Buffer) => createHash('sha256').update(datos).digest('hex');
 const EXTENSION: Record<string, string> = {
@@ -97,6 +103,7 @@ export class PagosService {
     private readonly supabase: SupabaseService,
     private readonly videos: VideosService,
     @Inject(CONFIGURACION) private readonly config: Configuracion,
+    private readonly kyc: KycService,
   ) {}
 
   get contratoV2(): string | null {
@@ -163,6 +170,8 @@ export class PagosService {
     const { pedido, rol } = await this.orders.cargarVisible(id, yo);
     if (rol !== 'proveedor') throw new ForbiddenException('El plan lo arma el proveedor');
     if (pedido.metodo_pago !== 'etapas') throw new BadRequestException('Este pedido no es por etapas');
+    // Armar el plan es aceptar el pedido: se exige lo mismo que al aceptar uno con garantía o directo.
+    this.kyc.exigir(yo, 'cobrar');
     // Un plan aceptado ya no se cambia, salvo que una de sus fechas haya pasado sin que se pagara: el contrato no lo
     // aceptaría (FechaInvalida) y el pedido quedaría sin poder pagarse.
     if (pedido.estado === 'aceptado' && pedido.plan_aceptado_en && !(await this.planConFechaPasada(id))) throw new ConflictException('El cliente ya aceptó el plan');
@@ -324,6 +333,8 @@ export class PagosService {
     const base = { pedido_id: pedido.id, fase: d.fase, autor_id: yo.id, para, entrega, tipo: d.tipo, titulo: d.titulo.trim() };
     if (d.tipo === 'archivo') {
       if (!d.ruta || !d.ruta.startsWith(`pedidos/${pedido.id}/${d.fase}/${yo.id}/`)) throw new BadRequestException('El archivo tiene que subirse desde WorkVille');
+      // Un archivo es una sola prueba: si se registrara dos veces, quitar una copia borraría el archivo de la otra.
+      if (await this.prisma.prueba.findFirst({ where: { ruta: d.ruta }, select: { id: true } })) throw new ConflictException('Ese archivo ya está registrado como prueba');
       const { data, error } = await this.supabase.admin.storage.from('pruebas').download(d.ruta);
       if (error || !data) throw new BadRequestException('No encontramos el archivo subido');
       const bytes = Buffer.from(await data.arrayBuffer());
@@ -338,6 +349,8 @@ export class PagosService {
       if (!video || video.usuario_id !== yo.id || video.uso !== 'prueba') throw new BadRequestException('Ese video no es tuyo');
       datos = { ...base, video_id: video.id, huella: sha256(`mux:${video.mux_upload_id}`) };
     }
+    // Lo que se sube con la disputa ya abierta queda sellado: es el expediente del árbitro.
+    if (para === 'disputa' && fase.estado === 'en_disputa') datos.sellada_en = new Date();
     return this.prisma.prueba.create({ data: datos });
   }
 
@@ -346,7 +359,8 @@ export class PagosService {
     if (!p || p.autor_id !== yo.id) throw new NotFoundException('No tienes esa prueba');
     if (p.sellada_en) throw new ConflictException('Esa prueba ya se entregó: queda en el expediente');
     await this.prisma.prueba.delete({ where: { id: p.id } });
-    if (p.ruta) await this.supabase.admin.storage.from('pruebas').remove([p.ruta]);
+    // El archivo se borra solo si ninguna otra prueba lo usa.
+    if (p.ruta && !(await this.prisma.prueba.count({ where: { ruta: p.ruta } }))) await this.supabase.admin.storage.from('pruebas').remove([p.ruta]);
     return { quitada: true };
   }
 
@@ -418,6 +432,7 @@ export class PagosService {
 
     if (d.funcion === 'crear_pedido' || d.funcion === 'pagar_directo') {
       if (rol !== 'cliente') throw new ForbiddenException('El pago lo hace el cliente');
+      exigirNoSuspendido(yo, 'pagar un pedido nuevo');
       if (pedido.estado !== 'aceptado') throw new ConflictException('El pedido todavía no está listo para pagar');
       const proveedor = pedido.direccion_proveedor ?? (await walletParaCobrar(this.prisma, pedido.proveedor));
       if (d.funcion === 'pagar_directo') {
@@ -478,6 +493,11 @@ export class PagosService {
     }
   }
 
+  /** Todas las wallets de una persona: la de la cuenta y las vinculadas. */
+  private async walletsDe(u: { id: string; direccion: string }): Promise<string[]> {
+    return [u.direccion, ...(await this.prisma.wallet.findMany({ where: { usuario_id: u.id } })).map((w) => w.direccion)];
+  }
+
   private async planEnContrato(pedidoId: string): Promise<FaseEnContrato[]> {
     const fases = await this.prisma.fase.findMany({ where: { pedido_id: pedidoId }, orderBy: { numero: 'asc' } });
     return fases.map((f) => ({ monto: BigInt(usdcAUnidades(formatoUsdc(String(f.monto_usdc)))), fechaLimiteSeg: BigInt(aSegundosUnix(f.fecha_limite)) }));
@@ -488,17 +508,49 @@ export class PagosService {
    * igual que en el contrato y avisa a quien corresponde.
    */
   async registrarV2(yo: Usuario | null, pedidoId: string, d: DatosPasoV2, confirmada: TransaccionConfirmada) {
+    try {
+      return await this.registrarV2UnaVez(yo, pedidoId, d, confirmada);
+    } catch (e) {
+      // Carrera con el sincronizador (o con otra pestaña): los dos registraron el mismo hash a la vez y el segundo
+      // choca con el índice único. El paso ya está registrado: no es un error para quien firmó.
+      if ((e as { code?: string }).code === 'P2002' && (await this.prisma.pasoPedido.findUnique({ where: { hash: confirmada.txHash } }))) {
+        if (yo) await this.completarTextoDelPaso(pedidoId, yo, d);
+        return this.orders.cargar(pedidoId);
+      }
+      throw e;
+    }
+  }
+
+  /**
+   * El sincronizador (cada 30 s) puede registrar el paso antes que quien lo firmó, y él no conoce el motivo de la
+   * disputa ni la decisión del árbitro: deja un texto por defecto. Cuando llega quien firmó, se completa.
+   */
+  private async completarTextoDelPaso(pedidoId: string, yo: Usuario, d: DatosPasoV2): Promise<void> {
+    if (d.fase === undefined) return;
+    const fase = { pedido_id: pedidoId, numero: d.fase };
+    // Solo quien abrió la disputa (el sincronizador lo deduce de la wallet que firmó) completa su motivo.
+    if (d.funcion === 'abrir_disputa' && d.motivo?.trim()) {
+      await this.prisma.fase.updateMany({ where: { ...fase, motivo_disputa: DISPUTA_SIN_MOTIVO, abierta_por: yo.id }, data: { motivo_disputa: d.motivo.trim() } });
+    }
+    if (d.funcion === 'resolver' && d.decision?.trim()) {
+      await this.prisma.fase.updateMany({ where: { ...fase, decision: RESUELTA_SIN_DECISION }, data: { decision: d.decision.trim() } });
+    }
+  }
+
+  private async registrarV2UnaVez(yo: Usuario | null, pedidoId: string, d: DatosPasoV2, confirmada: TransaccionConfirmada) {
     const pedido = await this.orders.cargar(pedidoId);
     const contrato = this.exigirV2(pedido);
-    if (await this.prisma.pasoPedido.findUnique({ where: { hash: confirmada.txHash } })) return this.orders.cargar(pedidoId);
+    if (await this.prisma.pasoPedido.findUnique({ where: { hash: confirmada.txHash } })) {
+      if (yo) await this.completarTextoDelPaso(pedidoId, yo, d);
+      return this.orders.cargar(pedidoId);
+    }
     const inv = invocacionDeSobre(confirmada.envelopeXdr, this.stellar.passphrase);
     if (!inv) throw new BadRequestException('Esa transacción no es una llamada a un contrato');
-    const walletsDe = async (u: { id: string; direccion: string }) => [u.direccion, ...(await this.prisma.wallet.findMany({ where: { usuario_id: u.id } })).map((w) => w.direccion)];
     const error = verificarInvocacionV2(inv, d.funcion, {
       contrato,
       numero: String(pedido.numero),
-      walletsCliente: await walletsDe(pedido.cliente),
-      walletsProveedor: pedido.direccion_proveedor ? [pedido.direccion_proveedor] : await walletsDe(pedido.proveedor),
+      walletsCliente: await this.walletsDe(pedido.cliente),
+      walletsProveedor: pedido.direccion_proveedor ? [pedido.direccion_proveedor] : await this.walletsDe(pedido.proveedor),
       plan: d.funcion === 'crear_pedido' ? await this.planEnContrato(pedido.id) : undefined,
       monto: d.funcion === 'pagar_directo' ? BigInt(usdcAUnidades(formatoUsdc(String(pedido.monto_usdc)))) : undefined,
       fase: d.fase,
@@ -509,15 +561,26 @@ export class PagosService {
     const antes = await this.prisma.fase.findMany({ where: { pedido_id: pedido.id }, orderBy: { numero: 'asc' } });
 
     if (d.funcion === 'pagar_directo') {
-      await this.prisma.$transaction(async (tx) => {
+      // El pago ya está en la red (verificado arriba): se registra aunque el pedido se haya cancelado mientras el cliente
+      // firmaba. Si no, el dinero quedaría en la wallet del proveedor con el pedido «cancelado» y sin forma de seguirlo.
+      const estabaCancelado = await this.prisma.$transaction(async (tx) => {
+        const actual = await tx.pedido.findUniqueOrThrow({ where: { id: pedido.id }, select: { estado: true } });
         const r = await tx.pedido.updateMany({
-          where: { id: pedido.id, estado: 'aceptado' },
+          where: { id: pedido.id, estado: { in: ['aceptado', 'cancelado'] } },
           data: { estado: 'pagado', direccion_cliente: inv.args[0] as string, direccion_proveedor: inv.args[1] as string },
         });
         if (r.count !== 1) throw new ConflictException('El pedido cambió mientras tanto');
         await tx.pasoPedido.create({ data: { pedido_id: pedido.id, accion: 'pagar_directo', hash: confirmada.txHash, declarado_por: declarante.id, en_cadena: true, ledger: confirmada.ledger, verificado_en: new Date() } });
+        return actual.estado === 'cancelado';
       });
-      await this.avisos.crear(pedido.proveedor_id, 'pago_directo', `${pedido.cliente.nombre} te pagó directo ${formatoUsdc(String(pedido.monto_usdc))} USDC (pedido #${pedido.numero}). Ya está en tu wallet.`, pedido.id);
+      const monto = formatoUsdc(String(pedido.monto_usdc));
+      if (estabaCancelado) {
+        this.log.warn(`Pedido #${pedido.numero}: llegó un pago directo después de cancelarlo; vuelve a «pagado»`);
+        await this.avisos.crear(pedido.proveedor_id, 'pago_directo', `El pedido #${pedido.numero} estaba cancelado, pero ${pedido.cliente.nombre} ya te pagó directo ${monto} USDC. Vuelve a estar «pagado»: entrégalo o devuélvele el dinero.`, pedido.id);
+        await this.avisos.crear(pedido.cliente_id, 'pago_directo', `Tu pago directo de ${monto} USDC (pedido #${pedido.numero}) llegó después de que se cancelara. El pedido vuelve a estar «pagado»: habla con ${pedido.proveedor.nombre} por el chat.`, pedido.id);
+      } else {
+        await this.avisos.crear(pedido.proveedor_id, 'pago_directo', `${pedido.cliente.nombre} te pagó directo ${monto} USDC (pedido #${pedido.numero}). Ya está en tu wallet.`, pedido.id);
+      }
       return this.orders.cargar(pedido.id);
     }
 
@@ -528,11 +591,13 @@ export class PagosService {
     if (d.funcion === 'abrir_disputa' && faseTx !== null) {
       await this.prisma.fase.update({
         where: { pedido_id_numero: { pedido_id: pedido.id, numero: faseTx } },
-        data: { motivo_disputa: d.motivo?.trim() ?? 'Disputa abierta directo en el contrato.', abierta_por: declarante.id },
+        data: { motivo_disputa: d.motivo?.trim() || DISPUTA_SIN_MOTIVO, abierta_por: declarante.id },
       });
+      // Al abrir la disputa, las pruebas que ya había para ella quedan selladas: ninguna parte puede quitarlas.
+      await this.prisma.prueba.updateMany({ where: { pedido_id: pedido.id, fase: faseTx, para: 'disputa', sellada_en: null }, data: { sellada_en: new Date() } });
     }
     if (d.funcion === 'resolver' && faseTx !== null) {
-      await this.prisma.fase.update({ where: { pedido_id_numero: { pedido_id: pedido.id, numero: faseTx } }, data: { decision: d.decision?.trim() ?? 'Resuelta directo en el contrato.' } });
+      await this.prisma.fase.update({ where: { pedido_id_numero: { pedido_id: pedido.id, numero: faseTx } }, data: { decision: d.decision?.trim() || RESUELTA_SIN_DECISION } });
     }
     if (d.funcion === 'entregar_fase' && faseTx !== null) {
       // Las pruebas de esta entrega quedan selladas: ya no se pueden quitar.
@@ -575,11 +640,21 @@ export class PagosService {
 
   /** Deja las fases (y el estado del pedido) igual que en el contrato v2. */
   async sincronizar(pedidoId: string): Promise<void> {
-    const pedido = await this.prisma.pedido.findUniqueOrThrow({ where: { id: pedidoId } });
+    const pedido = await this.prisma.pedido.findUniqueOrThrow({ where: { id: pedidoId }, include: { cliente: true, proveedor: true } });
     if (pedido.contrato !== 'v2' || !this.contratoV2 || pedido.metodo_pago === 'directo') return;
-    const enCadena = (await this.stellar.leer(this.contratoV2, 'pedido', [arg.u64(String(pedido.numero))])) as { fases: never[] } | null;
+    const enCadena = (await this.stellar.leer(this.contratoV2, 'pedido', [arg.u64(String(pedido.numero))])) as Parameters<typeof revisarPedidoEnContrato>[0] | null;
     if (!enCadena) return;
-    const fases = fasesDesdeContrato(enCadena);
+    // Antes de copiar nada, el pedido del contrato tiene que ser el acordado (partes, fases y montos).
+    const distinto = revisarPedidoEnContrato(enCadena, {
+      walletsCliente: pedido.direccion_cliente ? [pedido.direccion_cliente] : await this.walletsDe(pedido.cliente),
+      walletsProveedor: pedido.direccion_proveedor ? [pedido.direccion_proveedor] : await this.walletsDe(pedido.proveedor),
+      plan: await this.planEnContrato(pedido.id),
+    });
+    if (distinto) {
+      this.log.error(`El pedido #${pedido.numero} del contrato no es el acordado (${distinto}): no se copia a la base`);
+      throw new ConflictException(`El pedido #${pedido.numero} que hay en el contrato no es el acordado (${distinto}). No se tomó en cuenta: si pagaste, avisa al árbitro.`);
+    }
+    const fases = fasesDesdeContrato(enCadena as { fases: never[] });
     await this.prisma.$transaction(async (tx) => {
       for (const [numero, f] of fases.entries()) {
         await tx.fase.updateMany({ where: { pedido_id: pedidoId, numero }, data: f });
